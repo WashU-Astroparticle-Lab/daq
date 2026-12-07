@@ -11,8 +11,8 @@ Bench setup this is written for:
 
 Run from the command line::
 
-    python -m daq.bench.led_pulse_sweep --fridge off --note "baseline, fridge warm"
-    python -m daq.bench.led_pulse_sweep --fridge on --nominal-only --repeats 20
+    python -m daq.bench.led_pulse_sweep --condition "bench, M625F2, 1 kOhm load"
+    python -m daq.bench.led_pulse_sweep --condition "bench, repeat after warm-up" --nominal-only --repeats 20
 
 Every setting is written to one HDF5 file as soon as it is measured (raw 8-bit codes plus
 the scope's scaling preamble, so nothing is lost to rounding), alongside a CSV with one
@@ -26,6 +26,7 @@ import argparse
 import csv
 import datetime as dt
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -154,7 +155,8 @@ class LEDPulseSweep:
     :param led: Open :class:`~daq.instruments.DC2200`.
     :param scope: Open :class:`~daq.instruments.DSOX1204A`.
     :param out_dir: Folder for the HDF5 and CSV files.
-    :param fridge: Dilution-fridge state for the record, e.g. ``"off"`` or ``"on"``.
+    :param condition: Free-text label for the test conditions (setup, location, anything that
+        differs between runs), stored with the data and used in the file name.
     :param note: Free-text note stored with the run.
     :param on_times_s: Pulse ON times to sweep.
     :param off_times_s: Pulse OFF times to sweep.
@@ -178,7 +180,7 @@ class LEDPulseSweep:
         scope: DSOX1204A,
         *,
         out_dir: Optional[Path] = None,
-        fridge: str = "unknown",
+        condition: str = "unspecified",
         note: str = "",
         on_times_s: Sequence[float] = ON_TIMES_S,
         off_times_s: Sequence[float] = OFF_TIMES_S,
@@ -193,7 +195,7 @@ class LEDPulseSweep:
     ) -> None:
         self.led, self.scope = led, scope
         self.out_dir = Path(out_dir) if out_dir else Path(get_data_folder()) / "led_pulse_sweep"
-        self.fridge, self.note = fridge, note
+        self.condition, self.note = condition, note
         self.on_times_s, self.off_times_s, self.currents_a = list(on_times_s), list(off_times_s), list(currents_a)
         self.capture_s, self.min_segments, self.max_segments = capture_s, min_segments, max_segments
         self.points, self.nominal_every = points, nominal_every
@@ -209,7 +211,7 @@ class LEDPulseSweep:
         """Return the ordered list of measurements, with nominal/dark checks interleaved.
 
         :param nominal_only: Measure only the nominal cases (plus a dark record), *repeats*
-            times -- for watching drift, e.g. while the fridge changes state.
+            times -- for watching drift over time.
         :param repeats: Number of nominal blocks when *nominal_only*.
         :returns: One dict per measurement with ``kind``, ``on_s``, ``off_s``, ``current_a``.
 
@@ -385,13 +387,14 @@ class LEDPulseSweep:
         setup = self.check_setup()
         self.out_dir.mkdir(parents=True, exist_ok=True)
         stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-        stem = self.out_dir / f"led_pulse_sweep_{stamp}_fridge-{self.fridge}"
+        slug = re.sub(r"[^A-Za-z0-9]+", "-", self.condition).strip("-")[:40] or "run"
+        stem = self.out_dir / f"led_pulse_sweep_{stamp}_{slug}"
         h5_path, csv_path = stem.with_suffix(".h5"), stem.with_suffix(".csv")
         print(f"{len(plan)} settings, roughly {self.estimate_s(plan) / 60:.0f} min. Writing {h5_path}")
         fields: Optional[List[str]] = None
         with h5py.File(h5_path, "w") as h5, open(csv_path, "w", newline="") as fh:
             h5.attrs.update(
-                fridge=self.fridge, note=self.note, started=dt.datetime.now().isoformat(),
+                condition=self.condition, note=self.note, started=dt.datetime.now().isoformat(),
                 nominal_only=nominal_only, plan_json=json.dumps(plan), setup_json=json.dumps(setup),
                 config_json=json.dumps(dict(capture_s=self.capture_s, min_segments=self.min_segments,
                                             max_segments=self.max_segments, points=self.points,
@@ -446,7 +449,8 @@ class LEDPulseSweep:
 def main(argv: Optional[Sequence[str]] = None) -> None:
     """Command-line entry point."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--fridge", required=True, help="dilution fridge state to record, e.g. on / off")
+    ap.add_argument("--condition", required=True,
+                    help='free-text label for the test conditions, e.g. "bench, M625F2"')
     ap.add_argument("--note", default="", help="free-text note stored with the run")
     ap.add_argument("--nominal-only", action="store_true", help="only the 4 nominal cases + dark")
     ap.add_argument("--repeats", type=int, default=1, help="nominal blocks with --nominal-only")
@@ -463,7 +467,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
               f"roughly {sweep.estimate_s(plan) / 60:.0f} min")
         return
     with DC2200() as led, DSOX1204A() as scope:
-        LEDPulseSweep(led, scope, out_dir=args.out, fridge=args.fridge, note=args.note,
+        LEDPulseSweep(led, scope, out_dir=args.out, condition=args.condition, note=args.note,
                       max_segments=args.max_segments).run(nominal_only=args.nominal_only, repeats=args.repeats)
 
 
