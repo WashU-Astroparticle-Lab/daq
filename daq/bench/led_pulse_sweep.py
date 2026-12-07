@@ -1,0 +1,434 @@
+# -*- coding: utf-8 -*-
+"""Sweep DC2200 LED pulses (ON time, OFF time, current) and record the photodiode on a scope.
+
+Bench setup this is written for:
+
+- Thorlabs DC2200 on its 2 A terminal (LED2), current limit 1.000 A, so pulse brightness in
+  percent is ``current_mA / 10``.
+- The DC2200's rear SMA MOD IN/OUT (a TTL copy of the pulse train in pulse mode) on scope
+  channel 2, which is also the trigger source.
+- The photodiode load resistor on scope channel 1.
+
+Run from the command line::
+
+    python -m daq.bench.led_pulse_sweep --fridge off --note "baseline, fridge warm"
+    python -m daq.bench.led_pulse_sweep --fridge on --nominal-only --repeats 20
+
+Every setting is written to one HDF5 file as soon as it is measured (raw 8-bit codes plus
+the scope's scaling preamble, so nothing is lost to rounding), alongside a CSV with one
+summary row per setting. An interrupted run keeps everything measured up to that point.
+
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import json
+import time
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from ..config import get_data_folder
+from ..instruments import DC2200, DSOX1204A, InstrumentError
+
+__all__ = [
+    "CURRENTS_A",
+    "LEDPulseSweep",
+    "NOMINAL_CASES",
+    "OFF_TIMES_S",
+    "ON_TIMES_S",
+    "pulse_metrics",
+]
+
+ON_TIMES_S: Tuple[float, ...] = (2e-6, 5e-6, 10e-6, 20e-6, 50e-6, 100e-6, 200e-6, 500e-6, 1e-3)
+OFF_TIMES_S: Tuple[float, ...] = (1e-3, 2e-3, 5e-3, 10e-3, 20e-3, 30e-3, 50e-3, 100e-3, 200e-3, 500e-3)
+# 0.1 % to 100 % of 1 A, log spaced (4 points per decade), plus the two nominal currents.
+CURRENTS_A: Tuple[float, ...] = tuple(
+    sorted(set(np.round(np.logspace(-3, 0, 13), 6).tolist()) | {0.099, 0.499})
+)
+NOMINAL_CASES: Tuple[Tuple[float, float, float], ...] = (
+    (50e-6, 30e-3, 0.099),
+    (50e-6, 30e-3, 0.499),
+    (100e-6, 30e-3, 0.099),
+    (100e-6, 30e-3, 0.499),
+)
+"""(ON time s, OFF time s, current A) for the four nominal operating points."""
+
+TTL_CHANNEL = 2
+PD_CHANNEL = 1
+TTL_SCALE_V = 1.0
+TTL_OFFSET_V = 2.5
+SCALE_RANGE_V = (1e-3, 5.0)
+"""Vertical scale limits for the photodiode channel, volts per division."""
+BASELINE_DIVS = 3.0
+"""Divisions below screen centre at which the pre-pulse baseline is placed."""
+TARGET_PEAK_DIVS = 6.0
+"""Divisions above the baseline the autoranged pulse peak should reach (screen top is 7)."""
+
+
+# ---------------------------------------------------------------------------- analysis
+def pulse_metrics(t: np.ndarray, v: np.ndarray, on_time_s: float) -> Dict[str, np.ndarray]:
+    """Per-segment pulse figures from photodiode records triggered on the LED's rising edge.
+
+    :param t: Sample times in seconds, trigger at 0, shape ``(points,)``.
+    :param v: Records in volts, shape ``(segments, points)``.
+    :param on_time_s: Programmed ON time.
+    :returns: Arrays of length ``segments``: ``baseline_v`` (mean before the trigger),
+        ``peak_v`` (maximum above baseline), ``top_v`` (mean above baseline over the middle of
+        the ON window, NaN when the window has under 3 samples), ``area_vs`` (integral above
+        baseline from the trigger to the end of the record), ``rise_s`` (10-90 % of peak) and
+        ``fall_s`` (90-10 % after the ON window ends, NaN when the record ends first).
+
+    """
+    v = np.atleast_2d(v)
+    pre = t < 0
+    baseline = v[:, pre].mean(axis=1) if pre.any() else np.zeros(len(v))
+    s = v - baseline[:, None]
+    after = t >= 0
+    peak = s[:, after].max(axis=1)
+    mid = (t >= 0.25 * on_time_s) & (t <= 0.9 * on_time_s)
+    top = s[:, mid].mean(axis=1) if mid.sum() >= 3 else np.full(len(v), np.nan)
+    area = np.trapz(s[:, after], t[after], axis=1)
+
+    def crossing(row: np.ndarray, level: float, start: float, rising: bool) -> float:
+        idx = np.flatnonzero((t >= start) & ((row >= level) if rising else (row <= level)))
+        return t[idx[0]] if idx.size else np.nan
+
+    rise, fall = np.full(len(v), np.nan), np.full(len(v), np.nan)
+    for i, row in enumerate(s):
+        if peak[i] <= 0:
+            continue
+        lo, hi = 0.1 * peak[i], 0.9 * peak[i]
+        rise[i] = crossing(row, hi, 0.0, True) - crossing(row, lo, 0.0, True)
+        t90 = crossing(row, hi, on_time_s, False)
+        fall[i] = crossing(row, lo, on_time_s, False) - crossing(row, hi, on_time_s * 0.98, False) \
+            if np.isfinite(t90) else np.nan
+    return dict(baseline_v=baseline, peak_v=peak, top_v=top, area_vs=area, rise_s=rise, fall_s=fall)
+
+
+def ttl_timing(t: np.ndarray, v: np.ndarray) -> Tuple[float, float]:
+    """Width of the first high stretch of the TTL record and its start time.
+
+    :param t: Sample times in seconds.
+    :param v: TTL record in volts.
+    :returns: ``(width_s, start_s)``; NaN where the edge is outside the record.
+
+    """
+    high = v > 0.5 * (np.nanmax(v) + np.nanmin(v))
+    up = np.flatnonzero(~high[:-1] & high[1:])
+    start = t[up[0] + 1] if up.size else (t[0] if high[0] else np.nan)
+    down = np.flatnonzero(high[:-1] & ~high[1:] & (t[1:] > (start if np.isfinite(start) else t[0])))
+    width = t[down[0] + 1] - start if down.size and np.isfinite(start) else np.nan
+    return width, start
+
+
+# ---------------------------------------------------------------------------- sweep
+class LEDPulseSweep:
+    """Step a DC2200 through pulse settings and record each on a DSOX1204A.
+
+    :param led: Open :class:`~daq.instruments.DC2200`.
+    :param scope: Open :class:`~daq.instruments.DSOX1204A`.
+    :param out_dir: Folder for the HDF5 and CSV files.
+    :param fridge: Dilution-fridge state for the record, e.g. ``"off"`` or ``"on"``.
+    :param note: Free-text note stored with the run.
+    :param on_times_s: Pulse ON times to sweep.
+    :param off_times_s: Pulse OFF times to sweep.
+    :param currents_a: Pulse currents to sweep.
+    :param capture_s: Target capture time per setting; the segment count is this divided by
+        the pulse period, clipped to ``[min_segments, max_segments]``.
+    :param min_segments: Fewest pulses captured per setting.
+    :param max_segments: Most pulses captured per setting (instrument limit 500).
+    :param points: Points per record (100, 250, 500 or 1000).
+    :param nominal_every: Re-measure the nominal cases and a dark record after this many
+        grid settings; ``0`` disables the interleaving.
+    :param expected_limit_a: Current limit the DC2200 must read back; the run aborts otherwise,
+        because the limit defines what every brightness percentage means.
+    :param terminal: DC2200 output terminal the LED is on.
+
+    """
+
+    def __init__(
+        self,
+        led: DC2200,
+        scope: DSOX1204A,
+        *,
+        out_dir: Optional[Path] = None,
+        fridge: str = "unknown",
+        note: str = "",
+        on_times_s: Sequence[float] = ON_TIMES_S,
+        off_times_s: Sequence[float] = OFF_TIMES_S,
+        currents_a: Sequence[float] = CURRENTS_A,
+        capture_s: float = 1.0,
+        min_segments: int = 16,
+        max_segments: int = 50,
+        points: int = 1000,
+        nominal_every: int = 25,
+        expected_limit_a: float = 1.0,
+        terminal: int = 2,
+    ) -> None:
+        self.led, self.scope = led, scope
+        self.out_dir = Path(out_dir) if out_dir else Path(get_data_folder()) / "led_pulse_sweep"
+        self.fridge, self.note = fridge, note
+        self.on_times_s, self.off_times_s, self.currents_a = list(on_times_s), list(off_times_s), list(currents_a)
+        self.capture_s, self.min_segments, self.max_segments = capture_s, min_segments, max_segments
+        self.points, self.nominal_every = points, nominal_every
+        self.expected_limit_a, self.terminal = expected_limit_a, terminal
+        self._scale_guess: Dict[float, float] = {}
+
+    # ------------------------------------------------------------------ plan
+    def grid(self) -> List[Tuple[float, float, float]]:
+        """Return the full (ON, OFF, current) grid in measurement order."""
+        return [(on, off, cur) for off in self.off_times_s for on in self.on_times_s for cur in self.currents_a]
+
+    def plan(self, *, nominal_only: bool = False, repeats: int = 1) -> List[Dict[str, Any]]:
+        """Return the ordered list of measurements, with nominal/dark checks interleaved.
+
+        :param nominal_only: Measure only the nominal cases (plus a dark record), *repeats*
+            times -- for watching drift, e.g. while the fridge changes state.
+        :param repeats: Number of nominal blocks when *nominal_only*.
+        :returns: One dict per measurement with ``kind``, ``on_s``, ``off_s``, ``current_a``.
+
+        """
+        def block() -> List[Dict[str, Any]]:
+            items = [dict(kind="nominal", on_s=on, off_s=off, current_a=cur) for on, off, cur in NOMINAL_CASES]
+            return items + [dict(kind="dark", on_s=NOMINAL_CASES[0][0], off_s=NOMINAL_CASES[0][1], current_a=0.0)]
+
+        if nominal_only:
+            return [item for _ in range(repeats) for item in block()]
+        out = block()
+        for i, (on, off, cur) in enumerate(self.grid(), 1):
+            out.append(dict(kind="grid", on_s=on, off_s=off, current_a=cur))
+            if self.nominal_every and i % self.nominal_every == 0:
+                out += block()
+        return out + block()
+
+    def segments_for(self, period_s: float) -> int:
+        """Number of pulses to capture for a pulse period."""
+        return int(np.clip(round(self.capture_s / period_s), self.min_segments, self.max_segments))
+
+    def estimate_s(self, plan: Sequence[Dict[str, Any]]) -> float:
+        """Rough wall-clock estimate: settle + capture + ~60 ms per transferred segment + setup."""
+        total = 0.0
+        for item in plan:
+            period = item["on_s"] + item["off_s"]
+            n = self.segments_for(period)
+            total += min(3.0, max(0.05, 5 * period)) + n * period + 0.06 * n + 2.5
+        return total
+
+    # ------------------------------------------------------------------ hardware steps
+    def check_setup(self) -> Dict[str, Any]:
+        """Verify the bench matches what the sweep assumes, before anything is driven."""
+        limit = self.led.current_limit
+        if abs(limit - self.expected_limit_a) > 1e-6:
+            raise InstrumentError(
+                f"DC2200 current limit reads {limit} A, expected {self.expected_limit_a} A; "
+                "brightness percentages would mean different currents. Set the limit on the front panel."
+            )
+        if self.led.terminal != self.terminal:
+            raise InstrumentError(f"DC2200 terminal is {self.led.terminal}, expected {self.terminal}")
+        if not self.scope.has_segmented_memory():
+            raise InstrumentError("The scope reports no SGM license; segmented capture is unavailable.")
+        self.led.output = False
+        s = self.scope
+        s.configure_channel(PD_CHANNEL, scale_v=0.2, offset_v=0.2 * BASELINE_DIVS)
+        s.configure_channel(TTL_CHANNEL, scale_v=TTL_SCALE_V, offset_v=TTL_OFFSET_V)
+        for ch in (3, 4):
+            s.configure_channel(ch, scale_v=1.0, display=False)
+        s.configure_edge_trigger(source=f"CHANnel{TTL_CHANNEL}", level_v=1.5, sweep="NORMal")
+        s.prepare_transfer(points=self.points)
+        return dict(led_idn=self.led.idn, scope_idn=self.scope.idn, led_limit_a=limit,
+                    led_head=self.led.query(f"SYSTEM:TERMINAL{self.terminal}:HTYPE?"))
+
+    def _set_pd_scale(self, scale_v: float, baseline_v: float) -> float:
+        scale_v = float(np.clip(scale_v, *SCALE_RANGE_V))
+        self.scope.configure_channel(PD_CHANNEL, scale_v=scale_v, offset_v=baseline_v + BASELINE_DIVS * scale_v)
+        return self.scope.channel_scale(PD_CHANNEL)
+
+    def autorange(self, current_a: float, on_s: float, period_s: float) -> float:
+        """Choose the photodiode channel's volts/division so the pulse fills ~6 divisions.
+
+        Single real-time records are taken and the scale is widened on clipping or narrowed
+        when the pulse uses under 3 divisions, up to eight tries.
+
+        :returns: The volts/division finally set.
+
+        """
+        s = self.scope
+        scale = self._scale_guess.get(current_a, 0.2)
+        baseline = 0.0
+        scale = self._set_pd_scale(scale, baseline)
+        s.configure_acquisition()
+        for _ in range(8):
+            s.digitize(timeout_s=3 * period_s + 2)
+            wf = s.read_waveform(PD_CHANNEL)
+            t, v = wf.times(), wf.volts()
+            baseline = float(v[t < 0].mean()) if (t < 0).any() else 0.0
+            peak = float(v[t >= 0].max() - baseline)
+            if wf.clipped_fraction() > 0.001:
+                if scale >= SCALE_RANGE_V[1]:
+                    break
+                scale = self._set_pd_scale(scale * 4, baseline)
+                continue
+            if peak < 3 * scale and scale > SCALE_RANGE_V[0]:
+                scale = self._set_pd_scale(max(peak, 0.0) / TARGET_PEAK_DIVS, baseline)
+                continue
+            break
+        self._scale_guess[current_a] = scale
+        return scale
+
+    def measure(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Configure, capture and analyse one setting.
+
+        :returns: Dict with ``codes`` (segments x points), ``ttl_codes``, ``preambles``,
+            ``tags``, ``readback`` and summary ``stats``.
+
+        """
+        led, s = self.led, self.scope
+        on, off, cur = item["on_s"], item["off_s"], item["current_a"]
+        period = on + off
+        dark = cur <= 0
+        led.output = False
+        readback: Dict[str, Any] = {}
+        if not dark:
+            led.configure_pulse(on, off_time_s=off, brightness_pct=cur / led.current_limit * 100.0, count=0)
+            readback = led.settings()
+        window = max(1.6 * on, on + 20e-6)
+        s.configure_timebase(scale_s=window / 9.0)          # LEFT reference: 1 div pre-trigger
+        n = self.segments_for(period)
+        if dark:
+            # No pulses means no trigger: free-run so the record shows the bare baseline/pickup.
+            s.trigger_sweep = "AUTO"
+            scale = self._set_pd_scale(self._scale_guess.get(min(self.currents_a), 0.002), 0.0)
+        else:
+            s.trigger_sweep = "NORMal"
+            led.output = True
+            time.sleep(min(3.0, max(0.05, 5 * period)))
+            scale = self.autorange(cur, on, period)
+            readback["measured_current_a"] = led.measured_current
+        s.configure_acquisition(segments=max(n, 2))
+        took = s.digitize(timeout_s=n * period * 2 + 5)
+        led.output = False
+        count = s.segment_count()
+        codes, tags, first = s.read_segments(PD_CHANNEL, range(1, count + 1))
+        ttl_codes, _, ttl_first = s.read_segments(TTL_CHANNEL, [1])
+        if dark:
+            s.trigger_sweep = "NORMal"
+        t = first.times()
+        volts = (codes.astype(float) - first.y_reference) * first.y_increment + first.y_origin
+        m = pulse_metrics(t, volts, on)
+        ttl_v = (ttl_codes[0].astype(float) - ttl_first.y_reference) * ttl_first.y_increment + ttl_first.y_origin
+        ttl_width, ttl_start = ttl_timing(t, ttl_v)
+        clipped = float(np.mean((codes <= 0) | (codes >= 255)))
+        stats: Dict[str, Any] = dict(
+            segments=int(count), capture_s=round(took, 3), pd_scale_v=scale, clipped_fraction=clipped,
+            ttl_width_s=ttl_width, ttl_start_s=ttl_start,
+            tag_step_s=float(np.median(np.diff(tags))) if len(tags) > 1 else np.nan,
+        )
+        for key, arr in m.items():
+            stats[f"{key}_mean"] = float(np.nanmean(arr)) if np.isfinite(arr).any() else np.nan
+            stats[f"{key}_std"] = float(np.nanstd(arr)) if np.isfinite(arr).any() else np.nan
+        return dict(codes=codes, tags=tags, preamble=first.preamble, ttl_codes=ttl_codes,
+                    ttl_preamble=ttl_first.preamble, readback=readback, stats=stats)
+
+    # ------------------------------------------------------------------ run
+    def run(self, *, nominal_only: bool = False, repeats: int = 1) -> Path:
+        """Measure the whole plan, saving after every setting.
+
+        :param nominal_only: See :meth:`plan`.
+        :param repeats: See :meth:`plan`.
+        :returns: Path of the HDF5 file.
+
+        """
+        import h5py
+
+        plan = self.plan(nominal_only=nominal_only, repeats=repeats)
+        setup = self.check_setup()
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        stem = self.out_dir / f"led_pulse_sweep_{stamp}_fridge-{self.fridge}"
+        h5_path, csv_path = stem.with_suffix(".h5"), stem.with_suffix(".csv")
+        print(f"{len(plan)} settings, roughly {self.estimate_s(plan) / 60:.0f} min. Writing {h5_path}")
+        fields: Optional[List[str]] = None
+        with h5py.File(h5_path, "w") as h5, open(csv_path, "w", newline="") as fh:
+            h5.attrs.update(
+                fridge=self.fridge, note=self.note, started=dt.datetime.now().isoformat(),
+                nominal_only=nominal_only, plan_json=json.dumps(plan), setup_json=json.dumps(setup),
+                config_json=json.dumps(dict(capture_s=self.capture_s, min_segments=self.min_segments,
+                                            max_segments=self.max_segments, points=self.points,
+                                            nominal_every=self.nominal_every)),
+                scope_settings_json=json.dumps(self.scope.settings(), default=str),
+            )
+            writer = None
+            t_start = time.monotonic()
+            try:
+                for i, item in enumerate(plan):
+                    stamp_utc = dt.datetime.now(dt.timezone.utc).isoformat()
+                    try:
+                        res = self.measure(item)
+                    except InstrumentError as exc:
+                        print(f"[{i + 1}/{len(plan)}] {item} FAILED: {exc}")
+                        self.led.output = False
+                        row = dict(index=i, time_utc=stamp_utc, **item, error=str(exc))
+                    else:
+                        g = h5.create_group(f"points/{i:05d}")
+                        g.create_dataset("pd_codes", data=res["codes"], compression="gzip")
+                        g.create_dataset("pd_time_tags_s", data=res["tags"])
+                        g.create_dataset("ttl_codes", data=res["ttl_codes"], compression="gzip")
+                        g.attrs.update(time_utc=stamp_utc, pd_preamble=res["preamble"],
+                                       ttl_preamble=res["ttl_preamble"], **item,
+                                       readback_json=json.dumps(res["readback"], default=str))
+                        for k, v in res["stats"].items():
+                            g.attrs[k] = v
+                        h5.flush()
+                        row = dict(index=i, time_utc=stamp_utc, **item, error="", **res["stats"],
+                                   **{f"rb_{k}": v for k, v in res["readback"].items()
+                                      if k in ("pulse_on_time_s", "pulse_off_time_s", "pulse_brightness_pct",
+                                               "measured_current_a")})
+                        st = res["stats"]
+                        print(f"[{i + 1}/{len(plan)}] {item['kind']:7s} on {item['on_s']*1e6:7.1f} us  "
+                              f"off {item['off_s']*1e3:6.1f} ms  I {item['current_a']*1e3:7.1f} mA  ->  "
+                              f"peak {st['peak_v_mean']*1e3:9.3f} mV  (+/- {st['peak_v_std']*1e3:.3f})  "
+                              f"x{st['segments']}  elapsed {(time.monotonic() - t_start) / 60:.1f} min")
+                    if writer is None:
+                        fields = list(row.keys()) + [k for k in ("error",) if k not in row]
+                        writer = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
+                        writer.writeheader()
+                    writer.writerow(row)
+                    fh.flush()
+            finally:
+                self.led.output = False
+                h5.attrs["finished"] = dt.datetime.now().isoformat()
+        print(f"Done. {h5_path}\n      {csv_path}")
+        return h5_path
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    """Command-line entry point."""
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--fridge", required=True, help="dilution fridge state to record, e.g. on / off")
+    ap.add_argument("--note", default="", help="free-text note stored with the run")
+    ap.add_argument("--nominal-only", action="store_true", help="only the 4 nominal cases + dark")
+    ap.add_argument("--repeats", type=int, default=1, help="nominal blocks with --nominal-only")
+    ap.add_argument("--out", type=Path, default=None, help="output folder")
+    ap.add_argument("--max-segments", type=int, default=50, help="most pulses captured per setting")
+    ap.add_argument("--dry-run", action="store_true", help="print the plan and time estimate only")
+    args = ap.parse_args(argv)
+
+    if args.dry_run:
+        sweep = LEDPulseSweep.__new__(LEDPulseSweep)
+        LEDPulseSweep.__init__(sweep, None, None, max_segments=args.max_segments)  # type: ignore[arg-type]
+        plan = sweep.plan(nominal_only=args.nominal_only, repeats=args.repeats)
+        print(f"{len(plan)} settings ({sum(p['kind'] == 'grid' for p in plan)} grid), "
+              f"roughly {sweep.estimate_s(plan) / 60:.0f} min")
+        return
+    with DC2200() as led, DSOX1204A() as scope:
+        LEDPulseSweep(led, scope, out_dir=args.out, fridge=args.fridge, note=args.note,
+                      max_segments=args.max_segments).run(nominal_only=args.nominal_only, repeats=args.repeats)
+
+
+if __name__ == "__main__":
+    main()

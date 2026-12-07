@@ -9,14 +9,17 @@ from ._visa import (
     visa_backend_info,
 )
 from .dc2200 import DC2200
+from .dsox1204a import DSOX1204A, Waveform
 from .function_generator import Agilent33220A
 
 __all__ = [
     "Agilent33220A",
     "DC2200",
+    "DSOX1204A",
     "InstrumentError",
     "VisaInstrument",
     "probe_visa_resources",
     "trigger_for",
     "visa_backend_info",
+    "Waveform",
 ]

@@ -25,6 +25,7 @@ class Settings:
     mongodb_collection_name: str
     fgen_resource: Optional[str]
     led_resource: Optional[str]
+    scope_resource: Optional[str]
     fgen_trigger_port: Optional[int]
     led_trigger_port: Optional[int]
     visa_backend: str
@@ -44,6 +45,7 @@ class Settings:
             mongodb_collection_name=os.getenv("DAQ_MONGODB_COLLECTION_NAME", "measurement"),
             fgen_resource=_parse_optional_str(os.getenv("DAQ_FGEN_RESOURCE")),
             led_resource=_parse_optional_str(os.getenv("DAQ_LED_RESOURCE")),
+            scope_resource=_parse_optional_str(os.getenv("DAQ_SCOPE_RESOURCE")),
             fgen_trigger_port=_parse_optional_int(
                 os.getenv("DAQ_FGEN_TRIGGER_PORT"),
                 env_var="DAQ_FGEN_TRIGGER_PORT",
@@ -130,6 +132,11 @@ def get_fgen_resource() -> Optional[str]:
 def get_led_resource() -> Optional[str]:
     """Return the configured LED-driver VISA resource, or ``None`` to autodiscover."""
     return get_settings().led_resource
+
+
+def get_scope_resource() -> Optional[str]:
+    """Return the configured oscilloscope VISA resource, or ``None`` to autodiscover."""
+    return get_settings().scope_resource
 
 
 def get_fgen_trigger_port() -> Optional[int]:
