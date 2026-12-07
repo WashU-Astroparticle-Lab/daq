@@ -188,7 +188,7 @@ class DSOX1204A(VisaInstrument):
         instead, with its probe ratio forced to 1:1 (the instrument's default had been 10:1,
         which scales every external level by ten).
 
-        :param source: ``"CHANnel<n>"`` or ``"EXTernal"``.
+        :param source: ``"CHANnel<n>"``, ``"EXTernal"`` or ``"LINE"`` (the AC mains).
         :param level_v: Trigger level in volts.
         :param slope: ``"POSitive"`` or ``"NEGative"``.
         :param sweep: ``"NORMal"`` waits for a real trigger; ``"AUTO"`` free-runs without one.
@@ -206,8 +206,9 @@ class DSOX1204A(VisaInstrument):
             self.write(f":EXTernal:RANGe {external_range_v}V")
         self.write(":TRIGger:MODE EDGE")
         self.write(f":TRIGger:EDGE:SOURce {source}")
-        self.write(f":TRIGger:EDGE:SLOPe {slope}")
-        self.write(f":TRIGger:EDGE:LEVel {level_v}")
+        if not source.upper().startswith("LINE"):     # the AC-line trigger has no level or slope
+            self.write(f":TRIGger:EDGE:SLOPe {slope}")
+            self.write(f":TRIGger:EDGE:LEVel {level_v}")
         self.trigger_sweep = sweep
 
     @property

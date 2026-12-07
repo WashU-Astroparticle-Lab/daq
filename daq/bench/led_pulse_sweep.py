@@ -72,42 +72,63 @@ TARGET_PEAK_DIVS = 6.0
 
 # ---------------------------------------------------------------------------- analysis
 def pulse_metrics(t: np.ndarray, v: np.ndarray, on_time_s: float) -> Dict[str, np.ndarray]:
-    """Per-segment pulse figures from photodiode records triggered on the LED's rising edge.
+    """Per-segment pulse figures from photodiode records triggered on the DC2200 TTL edge.
 
-    :param t: Sample times in seconds, trigger at 0, shape ``(points,)``.
+    Light does not start at the trigger: on the bench the LED lit ~33 us after the TTL edge at
+    99 mA and ~8 us after at 499 mA, and a short spike follows turn-off. So every figure is
+    taken relative to where the light actually is -- the stretch above half the plateau --
+    rather than the programmed ON window.
+
+    :param t: Sample times in seconds, TTL rising edge at 0, shape ``(points,)``.
     :param v: Records in volts, shape ``(segments, points)``.
-    :param on_time_s: Programmed ON time.
-    :returns: Arrays of length ``segments``: ``baseline_v`` (mean before the trigger),
-        ``peak_v`` (maximum above baseline), ``top_v`` (mean above baseline over the middle of
-        the ON window, NaN when the window has under 3 samples), ``area_vs`` (integral above
-        baseline from the trigger to the end of the record), ``rise_s`` (10-90 % of peak) and
-        ``fall_s`` (90-10 % after the ON window ends, NaN when the record ends first).
+    :param on_time_s: Programmed ON time (kept for the record; the light window is measured).
+    :returns: Arrays of length ``segments``, NaN where no light was seen:
+        ``baseline_v`` (mean before the trigger); ``plateau_v`` (median above baseline while
+        lit); ``peak_v`` (maximum above baseline); ``spike_v`` (peak minus plateau, the
+        turn-off overshoot); ``delay_s`` (trigger to light at 50 % of plateau); ``width_s``
+        (time the light stays above 50 %); ``rise_s`` / ``fall_s`` (10-90 % of plateau);
+        ``area_vs`` (integral above baseline after the trigger).
 
     """
     v = np.atleast_2d(v)
+    n = len(v)
     pre = t < 0
-    baseline = v[:, pre].mean(axis=1) if pre.any() else np.zeros(len(v))
+    baseline = v[:, pre].mean(axis=1) if pre.any() else np.zeros(n)
     s = v - baseline[:, None]
     after = t >= 0
-    peak = s[:, after].max(axis=1)
-    mid = (t >= 0.25 * on_time_s) & (t <= 0.9 * on_time_s)
-    top = s[:, mid].mean(axis=1) if mid.sum() >= 3 else np.full(len(v), np.nan)
-    area = np.trapz(s[:, after], t[after], axis=1)
-
-    def crossing(row: np.ndarray, level: float, start: float, rising: bool) -> float:
-        idx = np.flatnonzero((t >= start) & ((row >= level) if rising else (row <= level)))
-        return t[idx[0]] if idx.size else np.nan
-
-    rise, fall = np.full(len(v), np.nan), np.full(len(v), np.nan)
-    for i, row in enumerate(s):
-        if peak[i] <= 0:
+    trapezoid = getattr(np, "trapezoid", None) or np.trapz   # numpy 2 renamed trapz
+    out = {k: np.full(n, np.nan) for k in
+           ("plateau_v", "peak_v", "spike_v", "delay_s", "width_s", "rise_s", "fall_s")}
+    out["baseline_v"] = baseline
+    out["area_vs"] = trapezoid(s[:, after], t[after], axis=1)
+    noise = s[:, pre].std(axis=1) if pre.sum() > 2 else np.zeros(n)
+    ta = t[after]
+    for i, row in enumerate(s[:, after]):
+        peak = row.max()
+        out["peak_v"][i] = peak
+        if peak <= max(5 * noise[i], 0):
+            continue                                   # no light distinguishable from noise
+        lit = row > 0.5 * np.percentile(row, 99)
+        plateau = float(np.median(row[lit]))
+        if plateau <= 0:
             continue
-        lo, hi = 0.1 * peak[i], 0.9 * peak[i]
-        rise[i] = crossing(row, hi, 0.0, True) - crossing(row, lo, 0.0, True)
-        t90 = crossing(row, hi, on_time_s, False)
-        fall[i] = crossing(row, lo, on_time_s, False) - crossing(row, hi, on_time_s * 0.98, False) \
-            if np.isfinite(t90) else np.nan
-    return dict(baseline_v=baseline, peak_v=peak, top_v=top, area_vs=area, rise_s=rise, fall_s=fall)
+        out["plateau_v"][i] = plateau
+        out["spike_v"][i] = peak - plateau
+        above = np.flatnonzero(row >= 0.5 * plateau)
+        on_i, off_i = above[0], above[-1]
+        out["delay_s"][i] = ta[on_i]
+        out["width_s"][i] = ta[off_i] - ta[on_i]
+
+        def first(mask: np.ndarray, start: int) -> float:
+            idx = np.flatnonzero(mask[start:])
+            return ta[start + idx[0]] if idx.size else np.nan
+
+        r10 = first(row >= 0.1 * plateau, 0)
+        r90 = first(row >= 0.9 * plateau, 0)
+        out["rise_s"][i] = r90 - r10
+        last90 = np.flatnonzero(row >= 0.9 * plateau)[-1]
+        out["fall_s"][i] = first(row <= 0.1 * plateau, last90) - ta[last90]
+    return out
 
 
 def ttl_timing(t: np.ndarray, v: np.ndarray) -> Tuple[float, float]:
@@ -296,30 +317,45 @@ class LEDPulseSweep:
         if not dark:
             led.configure_pulse(on, off_time_s=off, brightness_pct=cur / led.current_limit * 100.0, count=0)
             readback = led.settings()
-        window = max(1.6 * on, on + 20e-6)
+        # Light can lag the trigger by tens of us at low current, so leave ~100 us extra.
+        window = 1.3 * on + 100e-6
         s.configure_timebase(scale_s=window / 9.0)          # LEFT reference: 1 div pre-trigger
         n = self.segments_for(period)
         if dark:
             # No pulses means no trigger: free-run so the record shows the bare baseline/pickup.
-            s.trigger_sweep = "AUTO"
             scale = self._set_pd_scale(self._scale_guess.get(min(self.currents_a), 0.002), 0.0)
         else:
             s.trigger_sweep = "NORMal"
             led.output = True
             time.sleep(min(3.0, max(0.05, 5 * period)))
             scale = self.autorange(cur, on, period)
-            readback["measured_current_a"] = led.measured_current
-        s.configure_acquisition(segments=max(n, 2))
-        took = s.digitize(timeout_s=n * period * 2 + 5)
-        led.output = False
-        count = s.segment_count()
-        codes, tags, first = s.read_segments(PD_CHANNEL, range(1, count + 1))
-        ttl_codes, _, ttl_first = s.read_segments(TTL_CHANNEL, [1])
+            measured = led.measured_current
+            readback["measured_current_a"] = measured if abs(measured) < 1e30 else float("nan")  # 9.9e37 = no reading
         if dark:
-            s.trigger_sweep = "NORMal"
+            # With the LED off there is no TTL edge, and segmented capture always waits for real
+            # triggers, so trigger on the AC line: 60 Hz, always present, uncorrelated with the LED.
+            s.configure_edge_trigger(source="LINE", sweep="NORMal")
+            s.configure_acquisition(segments=self.min_segments)
+            try:
+                took = s.digitize(timeout_s=self.min_segments / 50 + 5)
+                count = s.segment_count()
+                codes, tags, first = s.read_segments(PD_CHANNEL, range(1, count + 1))
+                ttl_codes, _, ttl_first = s.read_segments(TTL_CHANNEL, [1])
+            finally:
+                s.configure_edge_trigger(source=f"CHANnel{TTL_CHANNEL}", level_v=1.5, sweep="NORMal")
+        else:
+            s.configure_acquisition(segments=max(n, 2))
+            took = s.digitize(timeout_s=n * period * 2 + 5)
+            led.output = False
+            count = s.segment_count()
+            codes, tags, first = s.read_segments(PD_CHANNEL, range(1, count + 1))
+            ttl_codes, _, ttl_first = s.read_segments(TTL_CHANNEL, [1])
         t = first.times()
         volts = (codes.astype(float) - first.y_reference) * first.y_increment + first.y_origin
         m = pulse_metrics(t, volts, on)
+        if dark:   # no light: keep baseline/peak/area (pickup), blank the light-shape figures
+            for key in ("plateau_v", "spike_v", "delay_s", "width_s", "rise_s", "fall_s"):
+                m[key] = np.full_like(m[key], np.nan)
         ttl_v = (ttl_codes[0].astype(float) - ttl_first.y_reference) * ttl_first.y_increment + ttl_first.y_origin
         ttl_width, ttl_start = ttl_timing(t, ttl_v)
         clipped = float(np.mean((codes <= 0) | (codes >= 255)))
@@ -391,7 +427,8 @@ class LEDPulseSweep:
                         st = res["stats"]
                         print(f"[{i + 1}/{len(plan)}] {item['kind']:7s} on {item['on_s']*1e6:7.1f} us  "
                               f"off {item['off_s']*1e3:6.1f} ms  I {item['current_a']*1e3:7.1f} mA  ->  "
-                              f"peak {st['peak_v_mean']*1e3:9.3f} mV  (+/- {st['peak_v_std']*1e3:.3f})  "
+                              f"plateau {st['plateau_v_mean']*1e3:9.3f} mV (+/- {st['plateau_v_std']*1e3:.3f})  "
+                              f"delay {st['delay_s_mean']*1e6:6.1f} us  lit {st['width_s_mean']*1e6:7.1f} us  "
                               f"x{st['segments']}  elapsed {(time.monotonic() - t_start) / 60:.1f} min")
                     if writer is None:
                         fields = list(row.keys()) + [k for k in ("error",) if k not in row]
