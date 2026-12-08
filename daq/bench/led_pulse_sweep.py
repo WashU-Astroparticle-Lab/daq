@@ -446,6 +446,11 @@ class LEDPulseSweep:
         return h5_path
 
 
+def _floats(text: str) -> List[float]:
+    """Parse a comma-separated list of numbers for the command line."""
+    return [float(x) for x in text.split(",") if x.strip()]
+
+
 def main(argv: Optional[Sequence[str]] = None) -> None:
     """Command-line entry point."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -457,18 +462,26 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     ap.add_argument("--out", type=Path, default=None, help="output folder")
     ap.add_argument("--max-segments", type=int, default=50, help="most pulses captured per setting")
     ap.add_argument("--dry-run", action="store_true", help="print the plan and time estimate only")
+    ap.add_argument("--on-us", type=_floats, default=None, help="comma-separated ON times in us")
+    ap.add_argument("--off-ms", type=_floats, default=None, help="comma-separated OFF times in ms")
+    ap.add_argument("--currents-ma", type=_floats, default=None, help="comma-separated currents in mA")
     args = ap.parse_args(argv)
+    grid = dict(
+        on_times_s=[x * 1e-6 for x in args.on_us] if args.on_us else ON_TIMES_S,
+        off_times_s=[x * 1e-3 for x in args.off_ms] if args.off_ms else OFF_TIMES_S,
+        currents_a=[x * 1e-3 for x in args.currents_ma] if args.currents_ma else CURRENTS_A,
+    )
 
     if args.dry_run:
         sweep = LEDPulseSweep.__new__(LEDPulseSweep)
-        LEDPulseSweep.__init__(sweep, None, None, max_segments=args.max_segments)  # type: ignore[arg-type]
+        LEDPulseSweep.__init__(sweep, None, None, max_segments=args.max_segments, **grid)  # type: ignore[arg-type]
         plan = sweep.plan(nominal_only=args.nominal_only, repeats=args.repeats)
         print(f"{len(plan)} settings ({sum(p['kind'] == 'grid' for p in plan)} grid), "
               f"roughly {sweep.estimate_s(plan) / 60:.0f} min")
         return
     with DC2200() as led, DSOX1204A() as scope:
         LEDPulseSweep(led, scope, out_dir=args.out, condition=args.condition, note=args.note,
-                      max_segments=args.max_segments).run(nominal_only=args.nominal_only, repeats=args.repeats)
+                      max_segments=args.max_segments, **grid).run(nominal_only=args.nominal_only, repeats=args.repeats)
 
 
 if __name__ == "__main__":
