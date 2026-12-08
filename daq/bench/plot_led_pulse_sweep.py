@@ -47,6 +47,10 @@ def load(paths: Sequence[Path]) -> List[Dict[str, float]]:
                     row[k] = float(v)
                 except (TypeError, ValueError):
                     row[k] = np.nan
+            # grid values from different runs differ in the last bits (5e-06 vs 4.999...e-06);
+            # round them so equal settings group together
+            for k in ("on_s", "off_s", "current_a"):
+                row[k] = float(f"{row[k]:.6g}")
             row["lit"] = row.get("plateau_v_mean", np.nan) > LIT_THRESHOLD_V
             rows.append(row)
     return rows
