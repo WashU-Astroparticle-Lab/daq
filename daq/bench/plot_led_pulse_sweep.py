@@ -9,12 +9,18 @@ Figures:
    with a power-law fit to the long-OFF points.
 2. ``lit_vs_on_time``     -- how long the light actually lasts against the programmed ON time.
 3. ``plateau_vs_current`` -- light level once on, with a proportional reference.
-4. ``spike_vs_on_time``   -- highest point above the plateau: the turn-off spike, except near 1 A
-   where it is the turn-on overshoot. Settings with < 10 us of light are left out (no plateau).
-5. ``nominal_over_time``  -- the interleaved nominal checks across every run given.
+4. ``nominal_over_time``  -- the interleaved nominal checks across every run given.
 
-A setting counts as "lit" only if its plateau exceeds ``LIT_THRESHOLD_V``: with no light the
-pulse-finder still reports a sub-millivolt "plateau" of noise, which must not be plotted as data.
+Points that would mislead are left out or marked:
+
+* "lit" only if the plateau exceeds ``LIT_THRESHOLD_V``: with no light the pulse-finder still
+  reports a sub-millivolt "plateau" of noise.
+* "flash only" when the pulse ended before the light reached half its level (delay >= ON): the
+  only light is the turn-off flash, so its "delay" and "duration" are not the LED's.
+* plateau only where the light was on for at least 5 rise times (it had settled).
+
+Turn-off spike and turn-on overshoot need the raw waveforms to separate, so they are not plotted
+here (see ``pulse_shape_plots.py`` in the results folder).
 
 """
 
@@ -85,13 +91,17 @@ def main(argv: Sequence[str] | None = None) -> None:
         plt.close(fig)
         print(f"wrote {args.out / name}.png")
 
-    # 1. delay vs current
+    def flash(r) -> bool:
+        return r["delay_s_mean"] >= r["on_s"]
+
+    # 1. delay vs current (flash-only pulses left out: their "delay" is just the ON time)
     fig, ax = plt.subplots(figsize=(7, 5))
+    real = [r for r in lit if not flash(r)]
     for off in offs:
-        pts = sorted((r["current_a"], r["delay_s_mean"]) for r in lit if r["off_s"] == off)
+        pts = sorted((r["current_a"], r["delay_s_mean"]) for r in real if r["off_s"] == off)
         cur = np.array([p[0] for p in pts]); dl = np.array([p[1] for p in pts])
         ax.scatter(cur * 1e3, dl * 1e6, s=14, color=cmap(onorm(off)), label=f"OFF {off * 1e3:g} ms", alpha=0.8)
-    rest = [(r["current_a"], r["delay_s_mean"]) for r in lit if r["off_s"] >= REST_OFF_S]
+    rest = [(r["current_a"], r["delay_s_mean"]) for r in real if r["off_s"] >= REST_OFF_S]
     if rest:
         cur = np.array([p[0] for p in rest]); dl = np.array([p[1] for p in rest])
         slope, icpt = np.polyfit(np.log10(cur), np.log10(dl), 1)
@@ -99,22 +109,31 @@ def main(argv: Sequence[str] | None = None) -> None:
         at100 = 10 ** (icpt + slope * np.log10(0.1))
         ax.plot(xs * 1e3, 10 ** (icpt + slope * np.log10(xs)) * 1e6, "k--", lw=1,
                 label=f"fit (OFF ≥ {REST_OFF_S * 1e3:g} ms): delay ∝ I^{slope:.2f}, {at100 * 1e6:.1f} µs at 100 mA")
-    ax.set(xscale="log", yscale="log", xlabel="LED current (mA)", ylabel="light delay after trigger (µs)",
-           title="Turn-on delay vs current (all ON times)")
+    ax.set(xscale="log", yscale="log", xlabel="LED current (mA)", ylabel="light delay after TTL edge (µs)",
+           title="Turn-on delay vs current (every ON time that produced real light)")
     ax.grid(alpha=0.3, which="both"); ax.legend(fontsize=7, ncol=2)
+    fig.text(0.01, 0.005, "Delay = TTL rising edge → light at 50 % of its level. Pulses that ended before the light "
+             "started are left out.", fontsize=7, color="0.4")
     save(fig, "delay_vs_current")
 
     # 2. lit duration vs programmed ON time (rested OFF times, averaged)
     fig, ax = plt.subplots(figsize=(7, 5))
     for c in currents:
-        by_on: Dict[float, List[float]] = {}
+        by_on: Dict[float, List[Dict[str, float]]] = {}
         for r in grid:
             if r["current_a"] == c and r["off_s"] >= REST_OFF_S:
-                by_on.setdefault(r["on_s"], []).append(r["width_s_mean"] if r["lit"] else 0.0)
+                by_on.setdefault(r["on_s"], []).append(r)
         if not by_on:
             continue
-        on = np.array(sorted(by_on)); w = np.array([np.mean(by_on[o]) for o in on])
-        ax.plot(on * 1e6, np.where(w > 0, w, np.nan) * 1e6, "o-", ms=3, color=cmap(cnorm(c)), label=f"{c * 1e3:.3g} mA")
+        on = np.array(sorted(by_on))
+        w = np.array([np.mean([r["width_s_mean"] if r["lit"] else 0.0 for r in by_on[o]]) for o in on])
+        fl = np.array([np.mean([r["lit"] and flash(r) for r in by_on[o]]) > 0.5 for o in on])
+        ok = (w > 0) & ~fl
+        col = cmap(cnorm(c))
+        ax.plot(on[ok] * 1e6, w[ok] * 1e6, "o-", ms=3, color=col, label=f"{c * 1e3:g} mA")
+        if fl.any():
+            ax.plot(on[fl] * 1e6, w[fl] * 1e6, "o", ms=5, mfc="none", mec=col)
+    ax.plot([], [], "o", ms=5, mfc="none", mec="0.4", label="flash only (pulse ended\nbefore the light started)")
     xs = np.array([1, 1000])
     ax.plot(xs, xs, "k:", lw=1, label="light = programmed")
     ax.set(xscale="log", yscale="log", xlabel="programmed ON time (µs)", ylabel="light actually on (µs)",
@@ -122,11 +141,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     ax.grid(alpha=0.3, which="both"); ax.legend(fontsize=7, ncol=2)
     save(fig, "lit_vs_on_time")
 
-    # 3. plateau vs current
+    # 3. plateau vs current, only where the light had time to settle
     fig, ax = plt.subplots(figsize=(7, 5))
-    pts = [(r["current_a"], r["plateau_v_mean"]) for r in lit if r["off_s"] >= REST_OFF_S and r["width_s_mean"] > 20e-6]
+    pts = [(r["current_a"], r["plateau_v_mean"]) for r in lit if r["off_s"] >= REST_OFF_S and not flash(r)
+           and r["width_s_mean"] >= max(20e-6, 5 * r["rise_s_mean"])]
     cur = np.array([p[0] for p in pts]); pl = np.array([p[1] for p in pts])
-    ax.scatter(cur * 1e3, pl * 1e3, s=14, color="C0", label="plateau (light on ≥ 20 µs)")
+    ax.scatter(cur * 1e3, pl * 1e3, s=14, color="C0", label="plateau (light on ≥ 5 rise times)")
     if len(cur):
         k = float(np.median(pl / cur))
         xs = np.logspace(np.log10(cur.min()), np.log10(cur.max()), 20)
@@ -136,39 +156,37 @@ def main(argv: Sequence[str] | None = None) -> None:
     ax.grid(alpha=0.3, which="both"); ax.legend(fontsize=8)
     save(fig, "plateau_vs_current")
 
-    # 4. peak above plateau (turn-off spike; turn-on overshoot near 1 A)
-    fig, ax = plt.subplots(figsize=(7, 5))
-    for c in currents:
-        by_on: Dict[float, List[float]] = {}
-        for r in lit:
-            if r["current_a"] == c and r["off_s"] >= REST_OFF_S and r["width_s_mean"] >= 10e-6:
-                by_on.setdefault(r["on_s"], []).append(r["spike_v_mean"])
-        if by_on:
-            on = np.array(sorted(by_on))
-            ax.plot(on * 1e6, [np.mean(by_on[o]) * 1e3 for o in on], "o-", ms=3, color=cmap(cnorm(c)), label=f"{c * 1e3:.3g} mA")
-    ax.set(xscale="log", xlabel="programmed ON time (µs)", ylabel="peak above plateau (mV)",
-           title="Peak above plateau (turn-off spike; turn-on overshoot near 1 A)")
-    ax.grid(alpha=0.3, which="both"); ax.legend(fontsize=7, ncol=2)
-    save(fig, "spike_vs_on_time")
-
-    # 5. nominal checks over time
+    # 4. nominal checks over time: one line segment per run (no lines across the gaps between runs)
     nom = [r for r in rows if r["kind"] == "nominal"]
     if nom:
         t0 = min(r["time"] for r in nom)
-        fig, axes = plt.subplots(2, 1, figsize=(8, 6), sharex=True)
-        for key in sorted({(r["on_s"], r["current_a"]) for r in nom}):
+        mins = lambda r: (r["time"] - t0).total_seconds() / 60
+        keys = sorted({(r["on_s"], r["current_a"]) for r in nom})
+        colors = ["#257de0", "#f47230", "#00b894", "#f2a600"]
+        fig, axes = plt.subplots(2, 1, figsize=(9, 6.5), sharex=True)
+        for col, key in zip(colors, keys):
             sel = sorted((r for r in nom if (r["on_s"], r["current_a"]) == key), key=lambda r: r["time"])
-            mins = [(r["time"] - t0).total_seconds() / 60 for r in sel]
-            pl = np.array([r["plateau_v_mean"] for r in sel])
-            label = f"{key[0] * 1e6:g} µs, {key[1] * 1e3:g} mA"
-            axes[0].plot(mins, (pl / pl[0] - 1) * 100, "o-", ms=3, label=label)
-            axes[1].plot(mins, [r["delay_s_mean"] * 1e6 for r in sel], "o-", ms=3, label=label)
-        axes[0].set(ylabel="plateau change from first check (%)", title="Nominal checks over the session")
-        axes[1].set(ylabel="light delay (µs)", xlabel="minutes since first check", yscale="log")
+            p0, d0 = sel[0]["plateau_v_mean"], sel[0]["delay_s_mean"]
+            for run in sorted({r["run"] for r in sel}):
+                rs = [r for r in sel if r["run"] == run]
+                x = [mins(r) for r in rs]
+                axes[0].plot(x, [(r["plateau_v_mean"] / p0 - 1) * 100 for r in rs], "o-", ms=3, color=col,
+                             label=f"{key[0] * 1e6:g} µs, {key[1] * 1e3:g} mA" if run == sel[0]["run"] else None)
+                axes[1].plot(x, [(r["delay_s_mean"] - d0) * 1e6 for r in rs], "o-", ms=3, color=col)
+        for run in sorted({r["run"] for r in nom}):
+            x0 = min(mins(r) for r in nom if r["run"] == run)
+            for a in axes:
+                a.axvline(x0, color="0.6", lw=0.8)
+            axes[0].text(x0, 1.02, f" run {int(run) + 1}", transform=axes[0].get_xaxis_transform(), fontsize=8, color="0.3")
+        axes[0].set(ylabel="light level change\nfrom first check (%)")
+        axes[1].set(ylabel="delay change from\nfirst check (µs)", xlabel="minutes since first check")
+        axes[0].set_title("Nominal checks over the session", pad=16)
+        axes[0].legend(fontsize=7, ncol=2)
         for a in axes:
-            a.grid(alpha=0.3); a.legend(fontsize=7)
+            a.grid(alpha=0.3)
+        fig.text(0.01, 0.005, "Grey lines = start of each run, where the scope re-picks its vertical scale; the small "
+                 "steps in light level line up with them. No data between runs.", fontsize=7, color="0.4")
         save(fig, "nominal_over_time")
-
 
 if __name__ == "__main__":
     main()
