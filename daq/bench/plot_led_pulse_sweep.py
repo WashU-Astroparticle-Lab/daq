@@ -9,7 +9,8 @@ Figures:
    with a power-law fit to the long-OFF points.
 2. ``lit_vs_on_time``     -- how long the light actually lasts against the programmed ON time.
 3. ``plateau_vs_current`` -- light level once on, with a proportional reference.
-4. ``spike_vs_on_time``   -- turn-off overshoot above the plateau.
+4. ``spike_vs_on_time``   -- highest point above the plateau: the turn-off spike, except near 1 A
+   where it is the turn-on overshoot. Settings with < 10 us of light are left out (no plateau).
 5. ``nominal_over_time``  -- the interleaved nominal checks across every run given.
 
 A setting counts as "lit" only if its plateau exceeds ``LIT_THRESHOLD_V``: with no light the
@@ -135,18 +136,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     ax.grid(alpha=0.3, which="both"); ax.legend(fontsize=8)
     save(fig, "plateau_vs_current")
 
-    # 4. turn-off spike
+    # 4. peak above plateau (turn-off spike; turn-on overshoot near 1 A)
     fig, ax = plt.subplots(figsize=(7, 5))
     for c in currents:
         by_on: Dict[float, List[float]] = {}
         for r in lit:
-            if r["current_a"] == c and r["off_s"] >= REST_OFF_S:
+            if r["current_a"] == c and r["off_s"] >= REST_OFF_S and r["width_s_mean"] >= 10e-6:
                 by_on.setdefault(r["on_s"], []).append(r["spike_v_mean"])
         if by_on:
             on = np.array(sorted(by_on))
             ax.plot(on * 1e6, [np.mean(by_on[o]) * 1e3 for o in on], "o-", ms=3, color=cmap(cnorm(c)), label=f"{c * 1e3:.3g} mA")
-    ax.set(xscale="log", xlabel="programmed ON time (µs)", ylabel="turn-off spike above plateau (mV)",
-           title="Turn-off overshoot")
+    ax.set(xscale="log", xlabel="programmed ON time (µs)", ylabel="peak above plateau (mV)",
+           title="Peak above plateau (turn-off spike; turn-on overshoot near 1 A)")
     ax.grid(alpha=0.3, which="both"); ax.legend(fontsize=7, ncol=2)
     save(fig, "spike_vs_on_time")
 
