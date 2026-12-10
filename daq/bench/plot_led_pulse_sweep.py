@@ -87,7 +87,8 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     def save(fig, name: str) -> None:
         fig.tight_layout()
-        fig.savefig(args.out / f"{name}.png", dpi=130)
+        fig.savefig(args.out / f"{name}.png", dpi=200)
+        fig.savefig(args.out / f"{name}.pdf")    # vector copy: zoom without blur
         plt.close(fig)
         print(f"wrote {args.out / name}.png")
 
