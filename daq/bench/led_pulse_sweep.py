@@ -13,6 +13,12 @@ Run from the command line::
 
     python -m daq.bench.led_pulse_sweep --condition "bench, M625F2, 1 kOhm load"
     python -m daq.bench.led_pulse_sweep --condition "bench, repeat after warm-up" --nominal-only --repeats 20
+    python -m daq.bench.led_pulse_sweep --condition "bench, nominal 10k" --nominal-only --pulses 10000 --warmup-min 20
+
+``--pulses N`` captures N pulses per setting in chunks of up to 500 (the scope's segment limit),
+taking the four nominal cases in turn so slow drift affects all four alike. It also locks the
+photodiode volts/division per current (autoranged once, then kept), because a change of
+volts/division alone moved the nominal plateau by up to ~1 % on 2026-12-08.
 
 Every setting is written to one HDF5 file as soon as it is measured (raw 8-bit codes plus
 the scope's scaling preamble, so nothing is lost to rounding), alongside a CSV with one
@@ -88,7 +94,9 @@ def pulse_metrics(t: np.ndarray, v: np.ndarray, on_time_s: float) -> Dict[str, n
         lit); ``peak_v`` (maximum above baseline); ``spike_v`` (peak minus plateau, the
         turn-off overshoot); ``delay_s`` (trigger to light at 50 % of plateau); ``width_s``
         (time the light stays above 50 %); ``rise_s`` / ``fall_s`` (10-90 % of plateau);
-        ``area_vs`` (integral above baseline after the trigger).
+        ``area_vs`` (integral above baseline after the trigger); ``plateau_mid_v`` (mean of the
+        middle 60 % of the lit window: away from both edges and the turn-off spike, and not
+        stepped by the 8-bit codes the way the median is).
 
     """
     v = np.atleast_2d(v)
@@ -99,7 +107,7 @@ def pulse_metrics(t: np.ndarray, v: np.ndarray, on_time_s: float) -> Dict[str, n
     after = t >= 0
     trapezoid = getattr(np, "trapezoid", None) or np.trapz   # numpy 2 renamed trapz
     out = {k: np.full(n, np.nan) for k in
-           ("plateau_v", "peak_v", "spike_v", "delay_s", "width_s", "rise_s", "fall_s")}
+           ("plateau_v", "plateau_mid_v", "peak_v", "spike_v", "delay_s", "width_s", "rise_s", "fall_s")}
     out["baseline_v"] = baseline
     out["area_vs"] = trapezoid(s[:, after], t[after], axis=1)
     noise = s[:, pre].std(axis=1) if pre.sum() > 2 else np.zeros(n)
@@ -119,6 +127,9 @@ def pulse_metrics(t: np.ndarray, v: np.ndarray, on_time_s: float) -> Dict[str, n
         on_i, off_i = above[0], above[-1]
         out["delay_s"][i] = ta[on_i]
         out["width_s"][i] = ta[off_i] - ta[on_i]
+        trim = int(0.2 * (off_i - on_i))
+        if off_i - on_i - 2 * trim >= 3:
+            out["plateau_mid_v"][i] = float(row[on_i + trim:off_i - trim + 1].mean())
 
         def first(mask: np.ndarray, start: int) -> float:
             idx = np.flatnonzero(mask[start:])
@@ -171,6 +182,9 @@ class LEDPulseSweep:
     :param expected_limit_a: Current limit the DC2200 must read back; the run aborts otherwise,
         because the limit defines what every brightness percentage means.
     :param terminal: DC2200 output terminal the LED is on.
+    :param lock_scale: Autorange the photodiode channel once per current, then keep that
+        volts/division for every later setting at the same current.
+    :param fixed_scales_v: Volts/division to use for given currents (A -> V/div); implies locking.
 
     """
 
@@ -192,6 +206,8 @@ class LEDPulseSweep:
         nominal_every: int = 25,
         expected_limit_a: float = 1.0,
         terminal: int = 2,
+        lock_scale: bool = False,
+        fixed_scales_v: Optional[Dict[float, float]] = None,
     ) -> None:
         self.led, self.scope = led, scope
         self.out_dir = Path(out_dir) if out_dir else Path(get_data_folder()) / "led_pulse_sweep"
@@ -201,21 +217,41 @@ class LEDPulseSweep:
         self.points, self.nominal_every = points, nominal_every
         self.expected_limit_a, self.terminal = expected_limit_a, terminal
         self._scale_guess: Dict[float, float] = {}
+        self.fixed_scales_v = {round(k, 6): v for k, v in (fixed_scales_v or {}).items()}
+        self.lock_scale = lock_scale or bool(self.fixed_scales_v)
+        self._locked: Dict[float, Tuple[float, float]] = {}     # current -> (V/div, baseline V)
 
     # ------------------------------------------------------------------ plan
     def grid(self) -> List[Tuple[float, float, float]]:
         """Return the full (ON, OFF, current) grid in measurement order."""
         return [(on, off, cur) for off in self.off_times_s for on in self.on_times_s for cur in self.currents_a]
 
-    def plan(self, *, nominal_only: bool = False, repeats: int = 1) -> List[Dict[str, Any]]:
+    def plan(self, *, nominal_only: bool = False, repeats: int = 1,
+             pulses: Optional[int] = None) -> List[Dict[str, Any]]:
         """Return the ordered list of measurements, with nominal/dark checks interleaved.
 
         :param nominal_only: Measure only the nominal cases (plus a dark record), *repeats*
             times -- for watching drift over time.
         :param repeats: Number of nominal blocks when *nominal_only*.
-        :returns: One dict per measurement with ``kind``, ``on_s``, ``off_s``, ``current_a``.
+        :param pulses: Capture this many pulses per setting, in chunks of ``max_segments``.
+            With *nominal_only* the four cases take turns chunk by chunk (dark record at the
+            start and end); otherwise each grid setting gets its chunks back to back.
+        :returns: One dict per measurement with ``kind``, ``on_s``, ``off_s``, ``current_a``
+            (and ``chunk``, ``want_segments`` when *pulses* is given).
 
         """
+        if pulses:
+            chunks = [min(self.max_segments, pulses - k) for k in range(0, pulses, self.max_segments)]
+            dark = dict(kind="dark", on_s=NOMINAL_CASES[0][0], off_s=NOMINAL_CASES[0][1], current_a=0.0,
+                        chunk=0, want_segments=self.min_segments)
+            if nominal_only:
+                body = [dict(kind="nominal", on_s=on, off_s=off, current_a=cur, chunk=k, want_segments=n)
+                        for k, n in enumerate(chunks) for on, off, cur in NOMINAL_CASES]
+            else:
+                body = [dict(kind="grid", on_s=on, off_s=off, current_a=cur, chunk=k, want_segments=n)
+                        for on, off, cur in self.grid() for k, n in enumerate(chunks)]
+            return [dark] + body + [dict(dark)]
+
         def block() -> List[Dict[str, Any]]:
             items = [dict(kind="nominal", on_s=on, off_s=off, current_a=cur) for on, off, cur in NOMINAL_CASES]
             return items + [dict(kind="dark", on_s=NOMINAL_CASES[0][0], off_s=NOMINAL_CASES[0][1], current_a=0.0)]
@@ -234,12 +270,15 @@ class LEDPulseSweep:
         return int(np.clip(round(self.capture_s / period_s), self.min_segments, self.max_segments))
 
     def estimate_s(self, plan: Sequence[Dict[str, Any]]) -> float:
-        """Rough wall-clock estimate: settle + capture + ~60 ms per transferred segment + setup."""
+        """Wall-clock estimate: settle + capture + ~33 ms per transferred segment + ~1.5 s setup.
+
+        Fitted to the 2026-12-08 runs (predicted 37/26/32/29 min, took 38/26/32/29 min).
+        """
         total = 0.0
         for item in plan:
             period = item["on_s"] + item["off_s"]
-            n = self.segments_for(period)
-            total += min(3.0, max(0.05, 5 * period)) + n * period + 0.06 * n + 2.5
+            n = item.get("want_segments") or self.segments_for(period)
+            total += min(3.0, max(0.05, 5 * period)) + n * period + 0.033 * n + 1.46
         return total
 
     # ------------------------------------------------------------------ hardware steps
@@ -281,6 +320,21 @@ class LEDPulseSweep:
 
         """
         s = self.scope
+        key = round(current_a, 6)
+        if self.lock_scale and key in self._locked:
+            scale, baseline = self._locked[key]
+            return self._set_pd_scale(scale, baseline)
+        if key in self.fixed_scales_v:
+            scale = self._set_pd_scale(self.fixed_scales_v[key], 0.0)
+            s.configure_acquisition()
+            s.digitize(timeout_s=3 * period_s + 2)
+            wf = s.read_waveform(PD_CHANNEL)
+            t = wf.times()
+            baseline = float(wf.volts()[t < 0].mean()) if (t < 0).any() else 0.0
+            scale = self._set_pd_scale(scale, baseline)
+            self._locked[key] = (scale, baseline)
+            print(f"  scale locked at {scale * 1e3:g} mV/div for {current_a * 1e3:g} mA (fixed)")
+            return scale
         scale = self._scale_guess.get(current_a, 0.2)
         baseline = 0.0
         scale = self._set_pd_scale(scale, baseline)
@@ -301,6 +355,9 @@ class LEDPulseSweep:
                 continue
             break
         self._scale_guess[current_a] = scale
+        if self.lock_scale:
+            self._locked[key] = (scale, baseline)
+            print(f"  scale locked at {scale * 1e3:g} mV/div for {current_a * 1e3:g} mA (autoranged once)")
         return scale
 
     def measure(self, item: Dict[str, Any]) -> Dict[str, Any]:
@@ -322,7 +379,7 @@ class LEDPulseSweep:
         # Light can lag the trigger by tens of us at low current, so leave ~100 us extra.
         window = 1.3 * on + 100e-6
         s.configure_timebase(scale_s=window / 9.0)          # LEFT reference: 1 div pre-trigger
-        n = self.segments_for(period)
+        n = item.get("want_segments") or self.segments_for(period)
         if dark:
             # No pulses means no trigger: free-run so the record shows the bare baseline/pickup.
             scale = self._set_pd_scale(self._scale_guess.get(min(self.currents_a), 0.002), 0.0)
@@ -356,7 +413,7 @@ class LEDPulseSweep:
         volts = (codes.astype(float) - first.y_reference) * first.y_increment + first.y_origin
         m = pulse_metrics(t, volts, on)
         if dark:   # no light: keep baseline/peak/area (pickup), blank the light-shape figures
-            for key in ("plateau_v", "spike_v", "delay_s", "width_s", "rise_s", "fall_s"):
+            for key in ("plateau_v", "plateau_mid_v", "spike_v", "delay_s", "width_s", "rise_s", "fall_s"):
                 m[key] = np.full_like(m[key], np.nan)
         ttl_v = (ttl_codes[0].astype(float) - ttl_first.y_reference) * ttl_first.y_increment + ttl_first.y_origin
         ttl_width, ttl_start = ttl_timing(t, ttl_v)
@@ -372,19 +429,46 @@ class LEDPulseSweep:
         return dict(codes=codes, tags=tags, preamble=first.preamble, ttl_codes=ttl_codes,
                     ttl_preamble=ttl_first.preamble, readback=readback, stats=stats)
 
+    def warm_up(self, minutes: float) -> None:
+        """Pulse the LED through the nominal cases (30 s each, in turn) for *minutes*, no capture.
+
+        On 2026-12-08 the delay shortened by 0.2-0.4 us over the first ~20 min and then stayed flat.
+        """
+        if minutes <= 0:
+            return
+        end = time.monotonic() + minutes * 60
+        print(f"Warming up {minutes:g} min on the nominal cases ...")
+        try:
+            while time.monotonic() < end:
+                for on, off, cur in NOMINAL_CASES:
+                    self.led.output = False
+                    self.led.configure_pulse(on, off_time_s=off, brightness_pct=cur / self.led.current_limit * 100.0,
+                                             count=0)
+                    self.led.output = True
+                    time.sleep(max(0.0, min(30.0, end - time.monotonic())))
+                    if time.monotonic() >= end:
+                        break
+                print(f"  {max(0.0, (end - time.monotonic()) / 60):.1f} min left")
+        finally:
+            self.led.output = False
+
     # ------------------------------------------------------------------ run
-    def run(self, *, nominal_only: bool = False, repeats: int = 1) -> Path:
+    def run(self, *, nominal_only: bool = False, repeats: int = 1, pulses: Optional[int] = None,
+            warmup_min: float = 0.0) -> Path:
         """Measure the whole plan, saving after every setting.
 
         :param nominal_only: See :meth:`plan`.
         :param repeats: See :meth:`plan`.
+        :param pulses: See :meth:`plan`.
+        :param warmup_min: Minutes of pulsing (no capture) before the first measurement.
         :returns: Path of the HDF5 file.
 
         """
         import h5py
 
-        plan = self.plan(nominal_only=nominal_only, repeats=repeats)
+        plan = self.plan(nominal_only=nominal_only, repeats=repeats, pulses=pulses)
         setup = self.check_setup()
+        self.warm_up(warmup_min)
         self.out_dir.mkdir(parents=True, exist_ok=True)
         stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
         slug = re.sub(r"[^A-Za-z0-9]+", "-", self.condition).strip("-")[:40] or "run"
@@ -395,7 +479,8 @@ class LEDPulseSweep:
         with h5py.File(h5_path, "w") as h5, open(csv_path, "w", newline="") as fh:
             h5.attrs.update(
                 condition=self.condition, note=self.note, started=dt.datetime.now().isoformat(),
-                nominal_only=nominal_only, plan_json=json.dumps(plan), setup_json=json.dumps(setup),
+                nominal_only=nominal_only, pulses_per_setting=pulses or 0, warmup_min=warmup_min,
+                lock_scale=self.lock_scale, plan_json=json.dumps(plan), setup_json=json.dumps(setup),
                 config_json=json.dumps(dict(capture_s=self.capture_s, min_segments=self.min_segments,
                                             max_segments=self.max_segments, points=self.points,
                                             nominal_every=self.nominal_every)),
@@ -465,7 +550,21 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     ap.add_argument("--on-us", type=_floats, default=None, help="comma-separated ON times in us")
     ap.add_argument("--off-ms", type=_floats, default=None, help="comma-separated OFF times in ms")
     ap.add_argument("--currents-ma", type=_floats, default=None, help="comma-separated currents in mA")
+    ap.add_argument("--pulses", type=int, default=None,
+                    help="pulses per setting, captured in chunks of --max-segments (500 if not given); "
+                         "locks the volts/division per current")
+    ap.add_argument("--lock-scale", action="store_true",
+                    help="autorange once per current, then keep that volts/division")
+    ap.add_argument("--scale-mv", default="",
+                    help='fixed volts/division per current, e.g. "99:64,499:256" (mA:mV/div); implies locking')
+    ap.add_argument("--warmup-min", type=float, default=0.0,
+                    help="minutes of pulsing on the nominal cases before measuring (20 recommended)")
     args = ap.parse_args(argv)
+    if args.pulses and args.max_segments == 50:
+        args.max_segments = DSOX1204A.MAX_SEGMENTS
+    fixed = {float(c) * 1e-3: float(v) * 1e-3
+             for c, v in (pair.split(":") for pair in args.scale_mv.split(",") if pair.strip())}
+    lock = args.lock_scale or bool(args.pulses)
     grid = dict(
         on_times_s=[x * 1e-6 for x in args.on_us] if args.on_us else ON_TIMES_S,
         off_times_s=[x * 1e-3 for x in args.off_ms] if args.off_ms else OFF_TIMES_S,
@@ -475,13 +574,19 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if args.dry_run:
         sweep = LEDPulseSweep.__new__(LEDPulseSweep)
         LEDPulseSweep.__init__(sweep, None, None, max_segments=args.max_segments, **grid)  # type: ignore[arg-type]
-        plan = sweep.plan(nominal_only=args.nominal_only, repeats=args.repeats)
-        print(f"{len(plan)} settings ({sum(p['kind'] == 'grid' for p in plan)} grid), "
-              f"roughly {sweep.estimate_s(plan) / 60:.0f} min")
+        plan = sweep.plan(nominal_only=args.nominal_only, repeats=args.repeats, pulses=args.pulses)
+        pulses = sum(p.get("want_segments") or sweep.segments_for(p["on_s"] + p["off_s"])
+                     for p in plan if p["kind"] != "dark")
+        print(f"{len(plan)} captures ({sum(p['kind'] == 'grid' for p in plan)} grid), {pulses} pulses, "
+              f"roughly {sweep.estimate_s(plan) / 60 + args.warmup_min:.0f} min"
+              + (f" including {args.warmup_min:g} min warm-up" if args.warmup_min else "")
+              + (f"; volts/division locked per current" if lock else ""))
         return
     with DC2200() as led, DSOX1204A() as scope:
         LEDPulseSweep(led, scope, out_dir=args.out, condition=args.condition, note=args.note,
-                      max_segments=args.max_segments, **grid).run(nominal_only=args.nominal_only, repeats=args.repeats)
+                      max_segments=args.max_segments, lock_scale=lock, fixed_scales_v=fixed,
+                      **grid).run(nominal_only=args.nominal_only, repeats=args.repeats, pulses=args.pulses,
+                                  warmup_min=args.warmup_min)
 
 
 if __name__ == "__main__":
