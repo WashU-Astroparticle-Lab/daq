@@ -553,8 +553,14 @@ def _key(on_s: float, off_s: float, current_a: float) -> Tuple[float, float, flo
 
 def pulses_on_record(csv_paths: Sequence[Path]) -> Dict[Tuple[float, float, float], int]:
     """Count the grid pulses already recorded per (ON s, OFF s, current A) in earlier run CSVs."""
+    import glob
+
     have: Dict[Tuple[float, float, float], int] = {}
-    for path in csv_paths:
+    # expand wildcards here: PowerShell passes "run_*.csv" through to Python unexpanded
+    paths = [m for p in csv_paths for m in (sorted(glob.glob(str(p))) if any(c in str(p) for c in "*?[") else [p])]
+    if not paths:
+        raise FileNotFoundError(f"no CSV files match {[str(p) for p in csv_paths]}")
+    for path in paths:
         with open(path, newline="") as fh:
             for r in csv.DictReader(fh):
                 if r.get("kind") == "grid" and not r.get("error") and r.get("segments"):
@@ -603,6 +609,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     # its shortest ON time (little or no light), and a scale locked there would clip longer pulses.
     lock = args.lock_scale or bool(args.pulses and args.nominal_only)
     have = pulses_on_record(args.have) if args.have else None
+    if have is not None:
+        print(f"{len(have)} grid settings on record in --have, {sum(have.values())} pulses")
     grid = dict(
         on_times_s=[x * 1e-6 for x in args.on_us] if args.on_us else ON_TIMES_S,
         off_times_s=[x * 1e-3 for x in args.off_ms] if args.off_ms else OFF_TIMES_S,
