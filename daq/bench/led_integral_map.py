@@ -43,7 +43,13 @@ def r6(x):
 
 def load(paths):
     """Measured grid: currents (A), ON times (us), integral (mV*us), noise, lit flag, delay (us)."""
+    import glob
+
     rows = []
+    # expand wildcards here: PowerShell passes "run_*.csv" through to Python unexpanded
+    paths = [m for p in paths for m in (sorted(glob.glob(str(p))) if any(c in str(p) for c in "*?[") else [p])]
+    if not paths:
+        raise FileNotFoundError("no CSV files given or matched")
     for p in paths:
         with open(p, newline="") as fh:
             rows += [r for r in csv.DictReader(fh) if r["kind"] == "grid"]
