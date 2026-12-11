@@ -14,11 +14,14 @@ Run from the command line::
     python -m daq.bench.led_pulse_sweep --condition "bench, M625F2, 1 kOhm load"
     python -m daq.bench.led_pulse_sweep --condition "bench, repeat after warm-up" --nominal-only --repeats 20
     python -m daq.bench.led_pulse_sweep --condition "bench, nominal 10k" --nominal-only --pulses 10000 --warmup-min 20
+    python -m daq.bench.led_pulse_sweep --condition "bench, top-up" --pulses 100 --off-ms 100 --have run1.csv run2.csv
 
-``--pulses N`` captures N pulses per setting in chunks of up to 500 (the scope's segment limit),
-taking the four nominal cases in turn so slow drift affects all four alike. It also locks the
-photodiode volts/division per current (autoranged once, then kept), because a change of
-volts/division alone moved the nominal plateau by up to ~1 % on 2026-12-08.
+``--pulses N`` captures N pulses per setting in chunks of up to 500 (the scope's segment limit).
+With ``--nominal-only`` the four nominal cases take turns chunk by chunk, so slow drift affects
+all four alike, and the photodiode volts/division is locked per current (autoranged once, then
+kept), because a change of volts/division alone moved the nominal plateau by up to ~1 % on
+2026-12-08. In a grid each setting is still autoranged (``--scale-mv`` fixes it by hand).
+``--have`` lists earlier run CSVs; each grid setting then gets only the pulses it is missing.
 
 Every setting is written to one HDF5 file as soon as it is measured (raw 8-bit codes plus
 the scope's scaling preamble, so nothing is lost to rounding), alongside a CSV with one
@@ -53,9 +56,10 @@ __all__ = [
 
 ON_TIMES_S: Tuple[float, ...] = (2e-6, 5e-6, 10e-6, 20e-6, 50e-6, 100e-6, 200e-6, 500e-6, 1e-3)
 OFF_TIMES_S: Tuple[float, ...] = (1e-3, 2e-3, 5e-3, 10e-3, 20e-3, 30e-3, 50e-3, 100e-3, 200e-3, 500e-3)
-# 0.1 % to 100 % of 1 A, log spaced (4 points per decade), plus the two nominal currents.
+# 0.1 % to 100 % of 1 A, log spaced (4 points per decade, 3 significant figures, as run on
+# 2026-12-08), plus the two nominal currents.
 CURRENTS_A: Tuple[float, ...] = tuple(
-    sorted(set(np.round(np.logspace(-3, 0, 13), 6).tolist()) | {0.099, 0.499})
+    sorted({float(f"{c:.3g}") for c in np.logspace(-3, 0, 13)} | {0.099, 0.499})
 )
 NOMINAL_CASES: Tuple[Tuple[float, float, float], ...] = (
     (50e-6, 30e-3, 0.099),
@@ -226,8 +230,8 @@ class LEDPulseSweep:
         """Return the full (ON, OFF, current) grid in measurement order."""
         return [(on, off, cur) for off in self.off_times_s for on in self.on_times_s for cur in self.currents_a]
 
-    def plan(self, *, nominal_only: bool = False, repeats: int = 1,
-             pulses: Optional[int] = None) -> List[Dict[str, Any]]:
+    def plan(self, *, nominal_only: bool = False, repeats: int = 1, pulses: Optional[int] = None,
+             have: Optional[Dict[Tuple[float, float, float], int]] = None) -> List[Dict[str, Any]]:
         """Return the ordered list of measurements, with nominal/dark checks interleaved.
 
         :param nominal_only: Measure only the nominal cases (plus a dark record), *repeats*
@@ -236,20 +240,30 @@ class LEDPulseSweep:
         :param pulses: Capture this many pulses per setting, in chunks of ``max_segments``.
             With *nominal_only* the four cases take turns chunk by chunk (dark record at the
             start and end); otherwise each grid setting gets its chunks back to back.
+        :param have: Pulses already recorded per grid setting (see :func:`pulses_on_record`);
+            with *pulses*, each grid setting gets only the pulses still missing (a top-up).
         :returns: One dict per measurement with ``kind``, ``on_s``, ``off_s``, ``current_a``
             (and ``chunk``, ``want_segments`` when *pulses* is given).
 
         """
         if pulses:
-            chunks = [min(self.max_segments, pulses - k) for k in range(0, pulses, self.max_segments)]
+            def split(n: int) -> List[int]:
+                return [min(self.max_segments, n - k) for k in range(0, n, self.max_segments)]
+
+            chunks = split(pulses)
             dark = dict(kind="dark", on_s=NOMINAL_CASES[0][0], off_s=NOMINAL_CASES[0][1], current_a=0.0,
                         chunk=0, want_segments=self.min_segments)
             if nominal_only:
                 body = [dict(kind="nominal", on_s=on, off_s=off, current_a=cur, chunk=k, want_segments=n)
                         for k, n in enumerate(chunks) for on, off, cur in NOMINAL_CASES]
             else:
-                body = [dict(kind="grid", on_s=on, off_s=off, current_a=cur, chunk=k, want_segments=n)
-                        for on, off, cur in self.grid() for k, n in enumerate(chunks)]
+                have = have or {}
+                body = []
+                for on, off, cur in self.grid():
+                    missing = pulses - have.get(_key(on, off, cur), 0)
+                    for k, n in enumerate(split(missing) if missing > 0 else []):
+                        n = max(n, 2)                       # the scope's smallest segmented capture
+                        body.append(dict(kind="grid", on_s=on, off_s=off, current_a=cur, chunk=k, want_segments=n))
             return [dark] + body + [dict(dark)]
 
         def block() -> List[Dict[str, Any]]:
@@ -454,19 +468,20 @@ class LEDPulseSweep:
 
     # ------------------------------------------------------------------ run
     def run(self, *, nominal_only: bool = False, repeats: int = 1, pulses: Optional[int] = None,
-            warmup_min: float = 0.0) -> Path:
+            warmup_min: float = 0.0, have: Optional[Dict[Tuple[float, float, float], int]] = None) -> Path:
         """Measure the whole plan, saving after every setting.
 
         :param nominal_only: See :meth:`plan`.
         :param repeats: See :meth:`plan`.
         :param pulses: See :meth:`plan`.
+        :param have: See :meth:`plan`.
         :param warmup_min: Minutes of pulsing (no capture) before the first measurement.
         :returns: Path of the HDF5 file.
 
         """
         import h5py
 
-        plan = self.plan(nominal_only=nominal_only, repeats=repeats, pulses=pulses)
+        plan = self.plan(nominal_only=nominal_only, repeats=repeats, pulses=pulses, have=have)
         setup = self.check_setup()
         self.warm_up(warmup_min)
         self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -531,6 +546,23 @@ class LEDPulseSweep:
         return h5_path
 
 
+def _key(on_s: float, off_s: float, current_a: float) -> Tuple[float, float, float]:
+    """Setting key rounded to 6 significant figures, so values from different runs match."""
+    return tuple(float(f"{float(x):.6g}") for x in (on_s, off_s, current_a))  # type: ignore[return-value]
+
+
+def pulses_on_record(csv_paths: Sequence[Path]) -> Dict[Tuple[float, float, float], int]:
+    """Count the grid pulses already recorded per (ON s, OFF s, current A) in earlier run CSVs."""
+    have: Dict[Tuple[float, float, float], int] = {}
+    for path in csv_paths:
+        with open(path, newline="") as fh:
+            for r in csv.DictReader(fh):
+                if r.get("kind") == "grid" and not r.get("error") and r.get("segments"):
+                    k = _key(float(r["on_s"]), float(r["off_s"]), float(r["current_a"]))
+                    have[k] = have.get(k, 0) + int(float(r["segments"]))
+    return have
+
+
 def _floats(text: str) -> List[float]:
     """Parse a comma-separated list of numbers for the command line."""
     return [float(x) for x in text.split(",") if x.strip()]
@@ -552,9 +584,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     ap.add_argument("--currents-ma", type=_floats, default=None, help="comma-separated currents in mA")
     ap.add_argument("--pulses", type=int, default=None,
                     help="pulses per setting, captured in chunks of --max-segments (500 if not given); "
-                         "locks the volts/division per current")
+                         "with --nominal-only also locks the volts/division per current")
+    ap.add_argument("--have", type=Path, nargs="+", default=None,
+                    help="earlier run CSVs: with --pulses, measure only the pulses still missing per grid setting")
     ap.add_argument("--lock-scale", action="store_true",
-                    help="autorange once per current, then keep that volts/division")
+                    help="autorange once per current, then keep that volts/division "
+                         "(only where every ON time at a current reaches the full plateau)")
     ap.add_argument("--scale-mv", default="",
                     help='fixed volts/division per current, e.g. "99:64,499:256" (mA:mV/div); implies locking')
     ap.add_argument("--warmup-min", type=float, default=0.0,
@@ -564,7 +599,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         args.max_segments = DSOX1204A.MAX_SEGMENTS
     fixed = {float(c) * 1e-3: float(v) * 1e-3
              for c, v in (pair.split(":") for pair in args.scale_mv.split(",") if pair.strip())}
-    lock = args.lock_scale or bool(args.pulses)
+    # Lock automatically only for the nominal cases: in a grid the first setting at a current is
+    # its shortest ON time (little or no light), and a scale locked there would clip longer pulses.
+    lock = args.lock_scale or bool(args.pulses and args.nominal_only)
+    have = pulses_on_record(args.have) if args.have else None
     grid = dict(
         on_times_s=[x * 1e-6 for x in args.on_us] if args.on_us else ON_TIMES_S,
         off_times_s=[x * 1e-3 for x in args.off_ms] if args.off_ms else OFF_TIMES_S,
@@ -574,7 +612,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if args.dry_run:
         sweep = LEDPulseSweep.__new__(LEDPulseSweep)
         LEDPulseSweep.__init__(sweep, None, None, max_segments=args.max_segments, **grid)  # type: ignore[arg-type]
-        plan = sweep.plan(nominal_only=args.nominal_only, repeats=args.repeats, pulses=args.pulses)
+        plan = sweep.plan(nominal_only=args.nominal_only, repeats=args.repeats, pulses=args.pulses, have=have)
         pulses = sum(p.get("want_segments") or sweep.segments_for(p["on_s"] + p["off_s"])
                      for p in plan if p["kind"] != "dark")
         print(f"{len(plan)} captures ({sum(p['kind'] == 'grid' for p in plan)} grid), {pulses} pulses, "
@@ -586,7 +624,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         LEDPulseSweep(led, scope, out_dir=args.out, condition=args.condition, note=args.note,
                       max_segments=args.max_segments, lock_scale=lock, fixed_scales_v=fixed,
                       **grid).run(nominal_only=args.nominal_only, repeats=args.repeats, pulses=args.pulses,
-                                  warmup_min=args.warmup_min)
+                                  warmup_min=args.warmup_min, have=have)
 
 
 if __name__ == "__main__":
